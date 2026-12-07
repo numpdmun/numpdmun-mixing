@@ -1,0 +1,15 @@
+name: Build Mbud Space
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - run: cmake --build build --config Release
+      - run: choco install innosetup --version=6.4.3 -y --allow-downgrade
+      - run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MbudSpace-Setup
+          path: output/MbudSpace-Setup.exe
