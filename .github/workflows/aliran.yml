@@ -1,20 +1,10 @@
-name: Build Mbud Space
-on: [push, workflow_dispatch]
-jobs:
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: cmake -B build -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-      - run: cmake --build build --config Release
-      - run: |
-          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $iscc) {
-            choco install innosetup -y
-            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
+      - name: Stage VST3 bundle
+        shell: pwsh
+        run: |
+          $plugin = Get-ChildItem build -Directory -Filter "*.vst3" -Recurse |
+            Select-Object -First 1
+          if (-not $plugin) {
+            throw "No VST3 bundle was produced"
           }
-          & $iscc.FullName installer.iss
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MbudSpace-Setup
-          path: output/MbudSpace-Setup.exe
+          New-Item -ItemType Directory -Force build/installer/plugin | Out-Null
+          Copy-Item "$($plugin.FullName)/*" build/installer/plugin -Recurse -Force
