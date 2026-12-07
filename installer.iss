@@ -11,4 +11,4 @@ OutputDir=output
 OutputBaseFilename=MbudSpace-Setup
 
 [Files]
-Source: "build\MbudSpace_artefacts\Release\VST3\*.vst3\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "build\installer\plugin\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
