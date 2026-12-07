@@ -86,27 +86,29 @@ public:
         mixer.prepare (spec);
         mixer.setWetLatency (latency);
 
-        updateColorFilters();
+        for (auto& e : eqSmooth) e.reset (sr, 0.05);
+        airGainSmooth.reset (sr, 0.05);
+        airFreqSmooth.reset (sr, 0.05);
+        setEqTargets();
+        for (auto& e : eqSmooth) e.setCurrentAndTargetValue (e.getTargetValue());
+        airGainSmooth.setCurrentAndTargetValue (airGainSmooth.getTargetValue());
+        airFreqSmooth.setCurrentAndTargetValue (airFreqSmooth.getTargetValue());
+
+        updateColorFilters (0);
         lowShelf.prepare (spec);
         midPeak.prepare (spec);
         highShelfColor.prepare (spec);
 
-        updateAirFilter();
+        updateAirFilter (0);
         airShelf.prepare (spec);
 
-        for (int ch = 0; ch < 2; ++ch)
-        {
-            lpLow1[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-            lpLow2[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-            hpLow1[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-            hpLow2[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-
-            lpHigh1[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-            lpHigh2[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-            hpHigh1[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-            hpHigh2[ch].prepare ({ sr, (juce::uint32) maxBlock, 1 });
-        }
-        updateCrossoverCoeffs();
+        splitLow = splitHigh = 0.0f;
+        lowCoeff  = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 200.0f  / (float) sr);
+        highCoeff = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 2500.0f / (float) sr);
+        dcCoeff   = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 15.0f   / (float) sr);
+        dcState[0] = dcState[1] = 0.0f;
+        for (auto& band : bands) band.reset();
+        lastFocus = -1.0f;
 
         reverb.prepare (spec);
         preDelayLine.prepare (spec);
@@ -125,6 +127,18 @@ public:
         widthMidSmooth.reset (sr, 0.02);
         widthHighSmooth.reset (sr, 0.02);
         spaceMixSmooth.reset (sr, 0.02);
+
+        harmonySmooth.setCurrentAndTargetValue (stage ("harmonyOn", "harmony") / 100.0f);
+        satSmooth.setCurrentAndTargetValue (stage ("harmonyOn", "saturation") / 100.0f);
+        oddEvenSmooth.setCurrentAndTargetValue (get ("oddeven") / 100.0f);
+        widthLowSmooth.setCurrentAndTargetValue (stage ("widthOn", "widthLow", 100.0f) / 100.0f);
+        widthMidSmooth.setCurrentAndTargetValue (stage ("widthOn", "widthMid", 100.0f) / 100.0f);
+        widthHighSmooth.setCurrentAndTargetValue (stage ("widthOn", "widthHigh", 100.0f) / 100.0f);
+        spaceMixSmooth.setCurrentAndTargetValue (stage ("spaceOn", "spaceMix") / 100.0f);
+        mixer.setWetMixProportion (get ("bypass") > 0.5f ? 0.0f : get ("mix") / 100.0f);
+        mixer.reset();
+        reverb.reset();
+        preDelayLine.reset();
 
         rmsInSq = 1e-6f;
         rmsOutSq = 1e-6f;
@@ -156,7 +170,7 @@ public:
     const juce::String getName() const override           { return "Mbud Space"; }
     bool acceptsMidi() const override                     { return false; }
     bool producesMidi() const override                    { return false; }
-    double getTailLengthSeconds() const override          { return 2.5; }
+    double getTailLengthSeconds() const override          { return 6.0; }
     int getNumPrograms() override                         { return 1; }
     int getCurrentProgram() override                      { return 0; }
     void setCurrentProgram (int) override                 {}
@@ -191,13 +205,13 @@ private:
                 juce::NormalisableRange<float> (lo, hi, step), def));
         };
 
-        addF ("harmony",    "Harmony (%)",       0.0f, 100.0f, 0.1f, 35.0f);
-        addF ("saturation", "Saturation (%)",    0.0f, 100.0f, 0.1f, 25.0f);
+        addF ("harmony",    "Warmth (%)",       0.0f, 100.0f, 0.1f, 35.0f);
+        addF ("saturation", "Drive (%)",    0.0f, 100.0f, 0.1f, 25.0f);
         addF ("oddeven",    "Odd/Even (%)",      0.0f, 100.0f, 0.1f, 50.0f);
 
-        addF ("colorLow",   "Color Low (dB)",   -9.0f, 9.0f,   0.1f, 1.0f);
-        addF ("colorMid",   "Color Mid (dB)",   -9.0f, 9.0f,   0.1f, 0.0f);
-        addF ("colorHigh",  "Color High (dB)",  -9.0f, 9.0f,   0.1f, 1.5f);
+        addF ("colorLow",   "EQ Low (dB)",   -9.0f, 9.0f,   0.1f, 1.0f);
+        addF ("colorMid",   "EQ Mid (dB)",   -9.0f, 9.0f,   0.1f, 0.0f);
+        addF ("colorHigh",  "EQ High (dB)",  -9.0f, 9.0f,   0.1f, 1.5f);
 
         addF ("air",        "Air Boost (dB)",    0.0f, 12.0f,  0.1f, 2.5f);
         addF ("airFreq",    "Air Freq (Hz)",  4000.0f, 16000.0f, 10.0f, 10000.0f);
@@ -219,22 +233,50 @@ private:
         layout.add (std::make_unique<juce::AudioParameterChoice> (
             juce::ParameterID { "flowOrder", 1 }, "Signal Flow",
             juce::StringArray {
-                "HARMONY -> COLOR -> AIR -> WIDTH -> SPACE",
-                "HARMONY -> COLOR -> AIR -> SPACE -> WIDTH",
-                "COLOR -> HARMONY -> AIR -> WIDTH -> SPACE",
-                "WIDTH -> HARMONY -> COLOR -> AIR -> SPACE"
+                "SATURATE -> EQ -> AIR -> WIDTH -> SPACE",
+                "SATURATE -> EQ -> AIR -> SPACE -> WIDTH",
+                "EQ -> SATURATE -> AIR -> WIDTH -> SPACE",
+                "WIDTH -> SATURATE -> EQ -> AIR -> SPACE"
             }, 0));
+
+        // Harmony mengikuti key (default 0 = mati)
+        addF ("focus",      "Key Focus (%)",     0.0f, 100.0f, 0.1f, 0.0f);
+        layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "key", 1 }, "Key",
+            juce::StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 0));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "scale", 1 }, "Scale",
+            juce::StringArray { "Major", "Minor" }, 0));
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "bypass", 1 }, "Bypass", false));
+
+        for (auto* id : { "harmonyOn", "colorOn", "airOn", "widthOn", "spaceOn" })
+            layout.add (std::make_unique<juce::AudioParameterBool> (
+                juce::ParameterID { id, 1 }, juce::String (id), true));
 
         return layout;
     }
 
     float get (const char* id) const { return params.getRawParameterValue (id)->load(); }
 
-    void updateColorFilters()
+    // Nilai knob, atau nilai netral kalau modulnya OFF
+    float stage (const char* onId, const char* id, float netral = 0.0f) const
     {
-        const float loDb  = get ("colorLow");
-        const float midDb = get ("colorMid");
-        const float hiDb  = get ("colorHigh");
+        return get (onId) > 0.5f ? get (id) : netral;
+    }
+
+    void setEqTargets()
+    {
+        eqSmooth[0].setTargetValue (stage ("colorOn", "colorLow"));
+        eqSmooth[1].setTargetValue (stage ("colorOn", "colorMid"));
+        eqSmooth[2].setTargetValue (stage ("colorOn", "colorHigh"));
+        airGainSmooth.setTargetValue (stage ("airOn", "air"));
+        airFreqSmooth.setTargetValue (get ("airFreq"));
+    }
+
+    void updateColorFilters (int numSamples)
+    {
+        const float loDb  = eqSmooth[0].skip (numSamples);
+        const float midDb = eqSmooth[1].skip (numSamples);
+        const float hiDb  = eqSmooth[2].skip (numSamples);
 
         *lowShelf.state = juce::dsp::IIR::ArrayCoefficients<float>::makeLowShelf (
             sr, 160.0f, 0.707f, juce::Decibels::decibelsToGain (loDb));
@@ -244,39 +286,77 @@ private:
             sr, 4500.0f, 0.707f, juce::Decibels::decibelsToGain (hiDb));
     }
 
-    void updateAirFilter()
+    void updateAirFilter (int numSamples)
     {
-        const float freq = juce::jmin (get ("airFreq"), (float) sr * 0.45f);
-        const float gain = juce::Decibels::decibelsToGain (get ("air"));
+        const float freq = juce::jmin (airFreqSmooth.skip (numSamples), (float) sr * 0.45f);
+        const float gain = juce::Decibels::decibelsToGain (airGainSmooth.skip (numSamples));
         *airShelf.state = juce::dsp::IIR::ArrayCoefficients<float>::makeHighShelf (
             sr, freq, 0.65f, gain);
     }
 
-    void updateCrossoverCoeffs()
+    struct NoteFilter
     {
-        auto lp1 = juce::dsp::IIR::Coefficients<float>::makeLowPass (sr, 200.0f);
-        auto hp1 = juce::dsp::IIR::Coefficients<float>::makeHighPass (sr, 200.0f);
-        auto lp2 = juce::dsp::IIR::Coefficients<float>::makeLowPass (sr, 2500.0f);
-        auto hp2 = juce::dsp::IIR::Coefficients<float>::makeHighPass (sr, 2500.0f);
+        float b0 = 1, b1 = 0, b2 = 0, a2 = 0, z1[2] = {}, z2[2] = {};
+
+        void reset() { z1[0] = z1[1] = z2[0] = z2[1] = 0.0f; }
+
+        void set (double rate, double freq, double gainDb)
+        {
+            const double a = std::pow (10.0, gainDb / 40.0);
+            const double w = juce::MathConstants<double>::twoPi * freq / rate;
+            const double alpha = std::sin (w) / (2.0 * 17.0);
+            const double a0 = 1.0 + alpha / a;
+            b0 = (float) ((1.0 + alpha * a) / a0);
+            b1 = (float) (-2.0 * std::cos (w) / a0);
+            b2 = (float) ((1.0 - alpha * a) / a0);
+            a2 = (float) ((1.0 - alpha / a) / a0);
+        }
+
+        float process (float x, int ch)
+        {
+            const float y = b0 * x + z1[ch];
+            z1[ch] = b1 * x - b1 * y + z2[ch];
+            z2[ch] = b2 * x - a2 * y;
+            return y;
+        }
+    };
+
+    // Tonjolkan not yang masuk key, redam yang di luar (C2 sampai B6)
+    void runKeyFocus (juce::dsp::AudioBlock<float>& block)
+    {
+        const float focus = get ("focus") / 100.0f;
+        const int key = (int) get ("key"), scale = (int) get ("scale");
+
+        if (std::abs (focus - lastFocus) > 0.0005f || key != lastKey || scale != lastScale)
+        {
+            const int mask = scale == 0 ? 0xAB5 : 0x5AD;
+            for (int i = 0; i < (int) bands.size(); ++i)
+            {
+                const int midi = 36 + i;
+                const bool inKey = ((mask >> ((midi - key + 120) % 12)) & 1) != 0;
+                const double freq = 440.0 * std::pow (2.0, (midi - 69) / 12.0);
+                bands[(size_t) i].set (sr, juce::jmin (freq, sr * 0.45),
+                                       inKey ? 3.5 * focus : -7.0 * focus);
+            }
+            lastFocus = focus;
+            lastKey = key;
+            lastScale = scale;
+        }
 
         for (int ch = 0; ch < 2; ++ch)
         {
-            lpLow1[ch].coefficients = lp1;
-            lpLow2[ch].coefficients = lp1;
-            hpLow1[ch].coefficients = hp1;
-            hpLow2[ch].coefficients = hp1;
-
-            lpHigh1[ch].coefficients = lp2;
-            lpHigh2[ch].coefficients = lp2;
-            hpHigh1[ch].coefficients = hp2;
-            hpHigh2[ch].coefficients = hp2;
+            auto* d = block.getChannelPointer ((size_t) ch);
+            for (auto& band : bands)
+                for (size_t i = 0; i < block.getNumSamples(); ++i)
+                    d[i] = band.process (d[i], ch);
         }
     }
 
     void runStageHarmony (juce::dsp::AudioBlock<float>& block)
     {
-        harmonySmooth.setTargetValue (get ("harmony") / 100.0f);
-        satSmooth.setTargetValue (get ("saturation") / 100.0f);
+        runKeyFocus (block);
+        harmonySmooth.setTargetValue (stage ("harmonyOn", "harmony") / 100.0f);
+        satSmooth.setTargetValue (stage ("harmonyOn", "saturation") / 100.0f);
         oddEvenSmooth.setTargetValue (get ("oddeven") / 100.0f);
 
         auto up = oversampling.processSamplesUp (block);
@@ -306,28 +386,47 @@ private:
         }
 
         oversampling.processSamplesDown (block);
+
+        for (size_t ch = 0; ch < 2; ++ch)
+        {
+            auto* d = block.getChannelPointer (ch);
+            for (size_t i = 0; i < block.getNumSamples(); ++i)
+            {
+                dcState[ch] += dcCoeff * (d[i] - dcState[ch]);
+                d[i] -= dcState[ch];
+            }
+        }
     }
 
+    // Koefisien diperbarui tiap 32 sample supaya putaran knob tidak "kresek"
     void runStageColor (juce::dsp::AudioBlock<float>& block)
     {
-        updateColorFilters();
-        juce::dsp::ProcessContextReplacing<float> ctx (block);
-        lowShelf.process (ctx);
-        midPeak.process (ctx);
-        highShelfColor.process (ctx);
+        for (size_t start = 0; start < block.getNumSamples(); start += 32)
+        {
+            auto part = block.getSubBlock (start, juce::jmin ((size_t) 32, block.getNumSamples() - start));
+            updateColorFilters ((int) part.getNumSamples());
+            juce::dsp::ProcessContextReplacing<float> ctx (part);
+            lowShelf.process (ctx);
+            midPeak.process (ctx);
+            highShelfColor.process (ctx);
+        }
     }
 
     void runStageAir (juce::dsp::AudioBlock<float>& block)
     {
-        updateAirFilter();
-        airShelf.process (juce::dsp::ProcessContextReplacing<float> (block));
+        for (size_t start = 0; start < block.getNumSamples(); start += 32)
+        {
+            auto part = block.getSubBlock (start, juce::jmin ((size_t) 32, block.getNumSamples() - start));
+            updateAirFilter ((int) part.getNumSamples());
+            airShelf.process (juce::dsp::ProcessContextReplacing<float> (part));
+        }
     }
 
     void runStageWidth (juce::dsp::AudioBlock<float>& block)
     {
-        widthLowSmooth.setTargetValue (get ("widthLow") / 100.0f);
-        widthMidSmooth.setTargetValue (get ("widthMid") / 100.0f);
-        widthHighSmooth.setTargetValue (get ("widthHigh") / 100.0f);
+        widthLowSmooth.setTargetValue (stage ("widthOn", "widthLow", 100.0f) / 100.0f);
+        widthMidSmooth.setTargetValue (stage ("widthOn", "widthMid", 100.0f) / 100.0f);
+        widthHighSmooth.setTargetValue (stage ("widthOn", "widthHigh", 100.0f) / 100.0f);
 
         auto* L = block.getChannelPointer (0);
         auto* R = block.getChannelPointer (1);
@@ -339,47 +438,24 @@ private:
             const float wMd = widthMidSmooth.getNextValue();
             const float wHi = widthHighSmooth.getNextValue();
 
-            float bandLo[2], bandMid[2], bandHi[2];
-            const float inSmp[2] = { L[i], R[i] };
+            // Hanya sinyal side yang diubah, jadi di 100% suaranya utuh
+            const float mid  = 0.5f * (L[i] + R[i]);
+            const float side = 0.5f * (L[i] - R[i]);
 
-            for (int ch = 0; ch < 2; ++ch)
-            {
-                const float lo = lpLow2[ch].processSample (lpLow1[ch].processSample (inSmp[ch]));
-                const float aboveLo = hpLow2[ch].processSample (hpLow1[ch].processSample (inSmp[ch]));
+            splitLow += lowCoeff * (side - splitLow);
+            const float rest = side - splitLow;
+            splitHigh += highCoeff * (rest - splitHigh);
 
-                const float md = lpHigh2[ch].processSample (lpHigh1[ch].processSample (aboveLo));
-                const float hi = hpHigh2[ch].processSample (hpHigh1[ch].processSample (aboveLo));
-
-                bandLo[ch]  = lo;
-                bandMid[ch] = md;
-                bandHi[ch]  = hi;
-            }
-
-            auto widen = [] (float l, float r, float w, float& outL, float& outR)
-            {
-                const float m = 0.5f * (l + r);
-                const float s = 0.5f * (l - r) * w;
-                outL = m + s;
-                outR = m - s;
-            };
-
-            float loL, loR, mdL, mdR, hiL, hiR;
-            widen (bandLo[0],  bandLo[1],  wLo, loL, loR);
-            widen (bandMid[0], bandMid[1], wMd, mdL, mdR);
-            widen (bandHi[0],  bandHi[1],  wHi, hiL, hiR);
-
-            L[i] = loL + mdL + hiL;
-            R[i] = loR + mdR + hiR;
+            const float wide = wLo * splitLow + wMd * splitHigh + wHi * (rest - splitHigh);
+            L[i] = mid + wide;
+            R[i] = mid - wide;
         }
     }
 
     void runStageSpace (juce::dsp::AudioBlock<float>& block)
     {
-        const float mixTarget = get ("spaceMix") / 100.0f;
+        const float mixTarget = stage ("spaceOn", "spaceMix") / 100.0f;
         spaceMixSmooth.setTargetValue (mixTarget);
-
-        if (mixTarget <= 0.0001f && ! spaceMixSmooth.isSmoothing())
-            return;
 
         const float decaySec = get ("spaceDecay");
         const float preMs    = get ("spacePre");
@@ -387,7 +463,7 @@ private:
         juce::dsp::Reverb::Parameters revParams;
         revParams.roomSize   = juce::jlimit (0.15f, 0.96f, 0.35f + (decaySec / 6.0f) * 0.60f);
         revParams.damping    = 0.42f;
-        revParams.wetLevel   = 0.85f;
+        revParams.wetLevel   = 0.33f;
         revParams.dryLevel   = 0.0f;
         revParams.width      = 1.0f;
         revParams.freezeMode = 0.0f;
@@ -438,9 +514,11 @@ private:
         visState.inLevelL.store (peakInL, std::memory_order_relaxed);
         visState.inLevelR.store (peakInR, std::memory_order_relaxed);
 
-        mixer.setWetMixProportion (get ("mix") / 100.0f);
+        const bool bypassed = get ("bypass") > 0.5f;
+        mixer.setWetMixProportion (bypassed ? 0.0f : get ("mix") / 100.0f);
         mixer.pushDrySamples (block);
 
+        setEqTargets();
         const int flow = (int) get ("flowOrder");
         switch (flow)
         {
@@ -474,8 +552,6 @@ private:
                 break;
         }
 
-        mixer.mixWetSamples (block);
-
         const bool autoGainOn = get ("autoGain") > 0.5f;
         auto* outL = block.getChannelPointer (0);
         auto* outR = block.getChannelPointer (1);
@@ -500,7 +576,8 @@ private:
         }
         visState.autoGainDb.store (juce::Decibels::gainToDecibels (autoGainLinear), std::memory_order_relaxed);
 
-        outGain.setGainDecibels (get ("output"));
+        mixer.mixWetSamples (block);
+        outGain.setGainDecibels (bypassed ? 0.0f : get ("output"));
         outGain.process (juce::dsp::ProcessContextReplacing<float> (block));
 
         visState.pushSamples (outL, outR, (int) n);
@@ -514,8 +591,11 @@ private:
                                                      juce::dsp::IIR::Coefficients<float>>;
     StereoIIR lowShelf, midPeak, highShelfColor, airShelf;
 
-    juce::dsp::IIR::Filter<float> lpLow1[2], lpLow2[2], hpLow1[2], hpLow2[2];
-    juce::dsp::IIR::Filter<float> lpHigh1[2], lpHigh2[2], hpHigh1[2], hpHigh2[2];
+    std::array<NoteFilter, 60> bands;
+    float splitLow = 0.0f, splitHigh = 0.0f, lowCoeff = 0.0f, highCoeff = 0.0f;
+    float dcState[2] = {}, dcCoeff = 0.0f, lastFocus = -1.0f;
+    juce::SmoothedValue<float> eqSmooth[3], airGainSmooth, airFreqSmooth;
+    int lastKey = 0, lastScale = 0;
 
     juce::dsp::Reverb reverb;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Linear> preDelayLine { 16384 };
@@ -822,10 +902,10 @@ public:
         addAndMakeVisible (inMeter);
         addAndMakeVisible (outMeter);
 
-        flowBox.addItem ("HARMONY -> COLOR -> AIR -> WIDTH -> SPACE", 1);
-        flowBox.addItem ("HARMONY -> COLOR -> AIR -> SPACE -> WIDTH", 2);
-        flowBox.addItem ("COLOR -> HARMONY -> AIR -> WIDTH -> SPACE", 3);
-        flowBox.addItem ("WIDTH -> HARMONY -> COLOR -> AIR -> SPACE", 4);
+        flowBox.addItem ("SATURATE -> EQ -> AIR -> WIDTH -> SPACE", 1);
+        flowBox.addItem ("SATURATE -> EQ -> AIR -> SPACE -> WIDTH", 2);
+        flowBox.addItem ("EQ -> SATURATE -> AIR -> WIDTH -> SPACE", 3);
+        flowBox.addItem ("WIDTH -> SATURATE -> EQ -> AIR -> SPACE", 4);
         flowBox.setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff121922));
         flowBox.setColour (juce::ComboBox::textColourId, juce::Colour (0xff7df9ff));
         flowBox.setColour (juce::ComboBox::outlineColourId, juce::Colour (0xff2d4258));
@@ -848,8 +928,8 @@ public:
         const juce::Colour cTeal    (0xff14b8a6);
         const juce::Colour cGold    (0xffeab308);
 
-        setupKnob (harmonyKnob, "harmony",    "HARMONY",    cCyan);
-        setupKnob (satKnob,     "saturation", "SATURATION", cCyan);
+        setupKnob (harmonyKnob, "harmony",    "WARMTH",    cCyan);
+        setupKnob (satKnob,     "saturation", "DRIVE", cCyan);
         setupKnob (oddEvenKnob, "oddeven",    "ODD/EVEN",   cCyan);
 
         setupKnob (cLowKnob,    "colorLow",   "LOW",        cAmber);
@@ -869,6 +949,54 @@ public:
 
         setupKnob (mixKnob,     "mix",        "MIX",        cGold);
         setupKnob (outKnob,     "output",     "OUTPUT",     cGold);
+
+        setupKnob (focusKnob, "focus", "KEY FOCUS", cCyan);
+
+        for (auto* box : { &keyBox, &scaleBox })
+        {
+            box->setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff121922));
+            box->setColour (juce::ComboBox::textColourId, juce::Colour (0xff7df9ff));
+            box->setColour (juce::ComboBox::outlineColourId, juce::Colour (0xff2d4258));
+            addAndMakeVisible (*box);
+        }
+        keyBox.addItemList ({ "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 1);
+        scaleBox.addItemList ({ "Major", "Minor" }, 1);
+        keyAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.params, "key", keyBox);
+        scaleAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.params, "scale", scaleBox);
+
+        bypassBtn.setButtonText ("BYPASS");
+        bypassBtn.setClickingTogglesState (true);
+        bypassBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff161e28));
+        bypassBtn.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffff4d6d));
+        bypassBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (0xff8a9cb0));
+        bypassBtn.setColour (juce::TextButton::textColourOnId, juce::Colour (0xff0b0f14));
+        addAndMakeVisible (bypassBtn);
+        bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.params, "bypass", bypassBtn);
+
+        const juce::Colour warnaModul[5] = { cCyan, cAmber, cSky, cMagenta, cTeal };
+        const char* const idModul[5] = { "harmonyOn", "colorOn", "airOn", "widthOn", "spaceOn" };
+        for (int i = 0; i < 5; ++i)
+        {
+            auto& b = onBtn[i];
+            b.setClickingTogglesState (true);
+            b.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff161e28));
+            b.setColour (juce::TextButton::buttonOnColourId, warnaModul[i]);
+            b.setColour (juce::TextButton::textColourOffId, juce::Colour (0xff8a9cb0));
+            b.setColour (juce::TextButton::textColourOnId, juce::Colour (0xff0b0f14));
+            b.onStateChange = [&b] { b.setButtonText (b.getToggleState() ? "ON" : "OFF"); };
+            addAndMakeVisible (b);
+            onAtt[i] = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.params, idModul[i], b);
+            b.setButtonText (b.getToggleState() ? "ON" : "OFF");
+        }
+
+        presetBox.addItemList ({ "Netral", "Vokal Bening", "Vokal Hangat", "Drum Tebal",
+                                 "Gitar Lebar", "Master Halus", "Pad Mengawang" }, 1);
+        presetBox.setTextWhenNothingSelected ("Pilih preset");
+        presetBox.setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff121922));
+        presetBox.setColour (juce::ComboBox::textColourId, juce::Colour (0xff7df9ff));
+        presetBox.setColour (juce::ComboBox::outlineColourId, juce::Colour (0xff2d4258));
+        presetBox.onChange = [this] { applyPreset (presetBox.getSelectedId() - 1); };
+        addAndMakeVisible (presetBox);
 
         startTimerHz (15);
     }
@@ -897,11 +1025,7 @@ public:
 
         g.setColour (juce::Colour (0xff38f2ff));
         g.setFont (juce::Font (13.0f, juce::Font::bold));
-        g.drawText ("v0.2  |  UFO COCKPIT MULTI-STAGE ENHANCER", header.reduced (175.0f, 0.0f), juce::Justification::centredLeft);
-
-        g.setColour (juce::Colour (0xff94a3b8));
-        g.setFont (juce::Font (11.0f));
-        g.drawText ("VST3 BOUTIQUE SERIES", header.reduced (24.0f, 0.0f), juce::Justification::centredRight);
+        g.drawText ("v0.4  |  UFO COCKPIT MULTI-STAGE ENHANCER", header.reduced (175.0f, 0.0f), juce::Justification::centredLeft);
 
         auto flowCapsule = juce::Rectangle<float> (140.0f, 56.0f, getWidth() - 280.0f, 44.0f);
         g.setColour (juce::Colour (0xff161f2b).withAlpha (0.85f));
@@ -925,7 +1049,7 @@ public:
         g.setColour (juce::Colour (0xff2b3849));
         g.drawRoundedRectangle (deck, 14.0f, 1.0f);
 
-        const char* modTitles[5] = { "HARMONY", "COLOR / TONE", "AIR", "3-BAND WIDTH", "SPACE / REVERB" };
+        const char* modTitles[5] = { "SATURATION", "TONE EQ", "AIR", "3-BAND WIDTH", "SPACE / REVERB" };
         const juce::Colour modColors[5] = {
             juce::Colour (0xff2ce6ff), juce::Colour (0xffffb703),
             juce::Colour (0xff60a5fa), juce::Colour (0xffd946ef), juce::Colour (0xff14b8a6)
@@ -943,7 +1067,7 @@ public:
 
             g.setColour (modColors[i]);
             g.setFont (juce::Font (11.5f, juce::Font::bold));
-            g.drawText (modTitles[i], card.getX(), card.getY() + 6.0f, card.getWidth(), 18.0f, juce::Justification::centred);
+            g.drawText (modTitles[i], card.getX() + 9.0f, card.getY() + 6.0f, card.getWidth() - 44.0f, 18.0f, juce::Justification::centredLeft);
         }
     }
 
@@ -1010,6 +1134,14 @@ public:
         auto rightMaster = footer.removeFromRight (200);
         placeKnobHorizontal (mixKnob, leftMaster);
         placeKnobHorizontal (outKnob, rightMaster);
+
+        bypassBtn.setBounds (getWidth() - 178, 14, 100, 26);
+        presetBox.setBounds (getWidth() - 360, 14, 170, 26);
+        for (int i = 0; i < 5; ++i)
+            onBtn[i].setBounds (deckX + 8 + i * (cardW + 8) + cardW - 38, deckY + 14, 32, 17);
+        keyBox.setBounds (footer.getX() + 40, footer.getY() + 14, 70, 26);
+        scaleBox.setBounds (footer.getX() + 118, footer.getY() + 14, 100, 26);
+        placeKnobHorizontal (focusKnob, footer.withTrimmedLeft (234));
     }
 
 private:
@@ -1023,9 +1155,10 @@ private:
     void setupKnob (KnobUnit& k, const char* paramId, const char* title, juce::Colour accent)
     {
         k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-        k.slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 56, 12);
+        k.slider.setColour (juce::Slider::textBoxTextColourId, juce::Colour (0xffe2e8f0));
+        k.slider.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
         k.slider.setColour (juce::Slider::rotarySliderFillColourId, accent);
-        k.slider.setPopupDisplayEnabled (true, true, this);
         addAndMakeVisible (k.slider);
 
         k.label.setText (title, juce::dontSendNotification);
@@ -1035,6 +1168,8 @@ private:
         addAndMakeVisible (k.label);
 
         k.att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.params, paramId, k.slider);
+        k.slider.textFromValueFunction = [] (double v) { return juce::String (juce::roundToInt (v * 10.0) / 10.0); };
+        k.slider.updateText();
     }
 
     static void placeKnob (KnobUnit& k, juce::Rectangle<int> area)
@@ -1052,6 +1187,42 @@ private:
 
     void timerCallback() override { repaint(); }
 
+    // Preset tidak mengubah Key, Scale, Key Focus, Mix, dan Output
+    void applyPreset (int index)
+    {
+        if (index < 0)
+            return;
+
+        const char* const ids[] = { "harmony", "saturation", "oddeven", "colorLow", "colorMid", "colorHigh",
+                                    "air", "airFreq", "widthLow", "widthMid", "widthHigh",
+                                    "spaceDecay", "spacePre", "spaceMix" };
+        static const float presets[7][14] = {
+            {  0,  0, 50,  0.0f,  0.0f, 0.0f, 0.0f, 10000, 100, 100, 100, 2.0f, 15,  0 },
+            { 20, 15, 60, -1.5f,  0.5f, 2.0f, 4.0f, 11000, 100, 105, 120, 1.6f, 35, 14 },
+            { 45, 30, 75,  1.5f,  1.0f, 0.0f, 1.5f, 10000, 100, 105, 115, 1.4f, 25, 12 },
+            { 35, 60, 35,  3.0f, -1.5f, 2.0f, 2.0f,  9000,  60, 115, 130, 0.8f,  8,  8 },
+            { 25, 25, 55, -1.0f,  1.0f, 1.5f, 3.0f,  9000,  80, 150, 170, 1.8f, 20, 18 },
+            { 12, 10, 50,  0.5f,  0.0f, 0.5f, 1.5f, 13000,  80, 108, 118, 1.0f, 10,  3 },
+            { 30, 20, 60,  0.0f, -1.0f, 1.5f, 5.0f, 10000,  90, 150, 180, 4.5f, 45, 55 } };
+
+        auto set = [this] (const char* id, float value)
+        {
+            auto* p = proc.params.getParameter (id);
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (p->convertTo0to1 (value));
+            p->endChangeGesture();
+        };
+
+        for (int i = 0; i < 14; ++i)
+            set (ids[i], presets[index][i]);
+        for (auto* id : { "harmonyOn", "colorOn", "airOn", "widthOn", "spaceOn" })
+            set (id, 1.0f);
+    }
+
+    juce::ComboBox presetBox;
+    juce::TextButton onBtn[5];
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> onAtt[5];
+
     MbudSpaceProcessor& proc;
     CockpitLookAndFeel cockpitLnf;
     CockpitViewport viewport;
@@ -1068,7 +1239,11 @@ private:
     KnobUnit airKnob, airFreqKnob;
     KnobUnit wLowKnob, wMidKnob, wHighKnob;
     KnobUnit spDecayKnob, spPreKnob, spMixKnob;
-    KnobUnit mixKnob, outKnob;
+    KnobUnit mixKnob, outKnob, focusKnob;
+    juce::ComboBox keyBox, scaleBox;
+    juce::TextButton bypassBtn;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> keyAtt, scaleAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt;
 };
 
 juce::AudioProcessorEditor* MbudSpaceProcessor::createEditor()
