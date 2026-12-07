@@ -1,7 +1,7 @@
 [Setup]
 AppName=Mbud Space
 AppVersion=0.2.0
-DefaultDirName={commoncf64}\VST3\MbudSpace.vst3
+DefaultDirName={commoncf64}\VST3\Mbud Space.vst3
 DisableDirPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -11,4 +11,4 @@ OutputDir=output
 OutputBaseFilename=MbudSpace-Setup
 
 [Files]
-Source: "build\MbudSpace_artefacts\Release\VST3\MbudSpace.vst3\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "build\MbudSpace_artefacts\Release\VST3\Mbud Space.vst3\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
